@@ -13,10 +13,49 @@ namespace PcStayAwake
     {
         // ---------- Autostart ----------
 
-        public static bool IsAutostartEnabled()
+        public static bool IsAutostartEnabled(string expectedExePath = null)
         {
             using (var key = Registry.CurrentUser.OpenSubKey(AppInfo.RunKey, false))
-                return key != null && key.GetValue(AppInfo.Name) != null;
+            {
+                if (key == null) return false;
+                string raw = key.GetValue(AppInfo.Name) as string;
+                string exePath = ExtractExePath(raw);
+                if (string.IsNullOrEmpty(exePath) || !File.Exists(exePath))
+                    return false;
+                if (!string.IsNullOrEmpty(expectedExePath))
+                {
+                    try
+                    {
+                        return string.Equals(Path.GetFullPath(exePath), Path.GetFullPath(expectedExePath),
+                            StringComparison.OrdinalIgnoreCase);
+                    }
+                    catch
+                    {
+                        return false;
+                    }
+                }
+                return true;
+            }
+        }
+
+        static string ExtractExePath(string commandLine)
+        {
+            if (string.IsNullOrWhiteSpace(commandLine)) return null;
+            string s = commandLine.Trim();
+            if (s.StartsWith("\""))
+            {
+                int end = s.IndexOf('"', 1);
+                return end > 1 ? s.Substring(1, end - 1).Trim() : null;
+            }
+            int exeIdx = s.IndexOf(".exe", StringComparison.OrdinalIgnoreCase);
+            if (exeIdx >= 0)
+            {
+                int after = exeIdx + 4;
+                if (after == s.Length || char.IsWhiteSpace(s[after]))
+                    return s.Substring(0, after);
+            }
+            int space = s.IndexOf(' ');
+            return space > 0 ? s.Substring(0, space) : s;
         }
 
         public static void SetAutostart(bool enabled, string exePath)

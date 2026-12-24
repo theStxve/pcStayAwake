@@ -148,7 +148,7 @@ namespace PcStayAwake
             modeSystem.Checked = settings.Mode == AwakeMode.SystemOnly;
             simulateInput.Checked = settings.SimulateInput;
             simulateInput.Enabled = modeDisplay.Checked;
-            autostart.Checked = SystemIntegration.IsAutostartEnabled();
+            autostart.Checked = SystemIntegration.IsAutostartEnabled(Application.ExecutablePath);
             startBehavior.SelectedIndex = (int)settings.StartBehavior;
             int idx = Array.IndexOf(Settings.Durations, settings.DefaultDurationMinutes);
             defaultDuration.SelectedIndex = idx < 0 ? 0 : idx;
@@ -165,7 +165,7 @@ namespace PcStayAwake
 
             try
             {
-                if (autostart.Checked != SystemIntegration.IsAutostartEnabled())
+                if (autostart.Checked != SystemIntegration.IsAutostartEnabled(Application.ExecutablePath))
                     SystemIntegration.SetAutostart(autostart.Checked, Application.ExecutablePath);
             }
             catch (Exception ex)

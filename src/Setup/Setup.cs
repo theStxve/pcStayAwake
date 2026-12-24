@@ -115,7 +115,7 @@ namespace PcStayAwake.Setup
             AddFull(layout, startMenuInfo);
 
             desktopShortcut = new CheckBox { Text = "Verknüpfung auf dem Desktop erstellen", AutoSize = true, Checked = File.Exists(AppInfo.DesktopShortcut) };
-            autostart = new CheckBox { Text = "Mit Windows starten", AutoSize = true, Checked = !isUpdate || SystemIntegration.IsAutostartEnabled() };
+            autostart = new CheckBox { Text = "Mit Windows starten", AutoSize = true, Checked = !isUpdate || SystemIntegration.IsAutostartEnabled(AppInfo.InstalledExePath) };
             launchAfter = new CheckBox { Text = AppInfo.Name + " nach der Installation starten", AutoSize = true, Checked = true };
             AddFull(layout, desktopShortcut);
             AddFull(layout, autostart);

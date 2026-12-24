@@ -1,4 +1,5 @@
 using System;
+using System.Diagnostics;
 using System.Drawing;
 using System.Threading;
 using System.Windows.Forms;
@@ -13,19 +14,23 @@ namespace PcStayAwake
 
         readonly Settings settings;
         readonly NotifyIcon tray;
+        readonly ContextMenuStrip menu;
+        readonly Font toggleFont;
         readonly Control invoker;
         readonly System.Windows.Forms.Timer keepAliveTimer;
         readonly System.Windows.Forms.Timer countdownTimer;
         readonly EventWaitHandle showEvent;
         readonly EventWaitHandle exitEvent;
+        readonly Thread listener;
         readonly Icon iconActive, iconSystemOnly, iconPaused;
 
         readonly ToolStripMenuItem statusItem, toggleItem, durationMenu, modeDisplayItem, modeSystemItem;
 
         SettingsForm settingsForm;
         bool active;
-        DateTime? endTime;
-        bool exiting;
+        long? endTimestamp;
+        volatile bool exiting;
+        bool disposed;
 
         public TrayApp(bool launchedByAutostart)
         {
@@ -40,10 +45,11 @@ namespace PcStayAwake
             iconPaused = new Icon(IconArt.CreateIcon(IconVariant.Paused), iconSize);
 
             // ---- Menü ----
-            var menu = new ContextMenuStrip();
+            menu = new ContextMenuStrip();
             statusItem = new ToolStripMenuItem("Status") { Enabled = false };
             toggleItem = new ToolStripMenuItem("Pausieren", null, delegate { Toggle(); });
-            toggleItem.Font = new Font(toggleItem.Font, FontStyle.Bold);
+            toggleFont = new Font(toggleItem.Font, FontStyle.Bold);
+            toggleItem.Font = toggleFont;
 
             durationMenu = new ToolStripMenuItem("Aktiv für");
             foreach (int minutes in Settings.Durations)
@@ -85,7 +91,7 @@ namespace PcStayAwake
             // ---- Signale anderer Instanzen (zweiter Start / Setup / Deinstallation) ----
             showEvent = new EventWaitHandle(false, EventResetMode.AutoReset, AppInfo.ShowEventName);
             exitEvent = new EventWaitHandle(false, EventResetMode.AutoReset, AppInfo.ExitEventName);
-            var listener = new Thread(ListenForSignals) { IsBackground = true, Name = "SignalListener" };
+            listener = new Thread(ListenForSignals) { IsBackground = true, Name = "SignalListener" };
             listener.Start();
 
             // ---- Startzustand ----
@@ -105,10 +111,18 @@ namespace PcStayAwake
             SetActive(!active, settings.DefaultDurationMinutes);
         }
 
-        void SetActive(bool on, int minutes)
+        void SetActive(bool on, int minutes, bool persistLastActive = true)
         {
             active = on;
-            endTime = (on && minutes > 0) ? DateTime.Now.AddMinutes(minutes) : (DateTime?)null;
+            if (on && minutes > 0)
+            {
+                long durationTicks = (long)Math.Round(minutes * 60.0 * Stopwatch.Frequency);
+                endTimestamp = Stopwatch.GetTimestamp() + durationTicks;
+            }
+            else
+            {
+                endTimestamp = null;
+            }
 
             Power.Apply(active, settings.Mode);
             if (active)
@@ -121,7 +135,7 @@ namespace PcStayAwake
                 keepAliveTimer.Stop();
             }
 
-            if (settings.LastActive != active)
+            if (persistLastActive && settings.LastActive != active)
             {
                 settings.LastActive = active;
                 settings.Save();
@@ -130,9 +144,27 @@ namespace PcStayAwake
             foreach (ToolStripItem item in durationMenu.DropDownItems)
             {
                 var mi = item as ToolStripMenuItem;
-                if (mi != null) mi.Checked = active && (int)mi.Tag == (endTime.HasValue ? minutes : 0);
+                if (mi != null) mi.Checked = active && (int)mi.Tag == (endTimestamp.HasValue ? minutes : 0);
             }
             UpdateUi();
+        }
+
+        bool TryGetRemaining(out TimeSpan remaining)
+        {
+            if (!endTimestamp.HasValue)
+            {
+                remaining = TimeSpan.Zero;
+                return false;
+            }
+            long diff = endTimestamp.Value - Stopwatch.GetTimestamp();
+            if (diff <= 0)
+            {
+                remaining = TimeSpan.Zero;
+                return true;
+            }
+            long timeSpanTicks = (long)((double)diff * TimeSpan.TicksPerSecond / Stopwatch.Frequency);
+            remaining = TimeSpan.FromTicks(timeSpanTicks);
+            return true;
         }
 
         void SetMode(AwakeMode mode)
@@ -154,10 +186,11 @@ namespace PcStayAwake
 
         void OnCountdown()
         {
-            if (!active || !endTime.HasValue) return;
-            if (DateTime.Now >= endTime.Value)
+            if (!active || !endTimestamp.HasValue) return;
+            TimeSpan remaining;
+            if (TryGetRemaining(out remaining) && remaining <= TimeSpan.Zero)
             {
-                SetActive(false, 0);
+                SetActive(false, 0, false);
                 Notify("pcStayAwake pausiert", "Die eingestellte Zeit ist abgelaufen.");
                 return;
             }
@@ -166,18 +199,38 @@ namespace PcStayAwake
 
         void OnPowerModeChanged(object sender, PowerModeChangedEventArgs e)
         {
-            if (e.Mode == PowerModes.Resume)
-                invoker.BeginInvoke((MethodInvoker)delegate { if (active) KeepAlive(); });
+            if (e.Mode == PowerModes.Resume && !exiting)
+            {
+                BeginInvokeSafe(delegate
+                {
+                    if (exiting || !active) return;
+                    TimeSpan remaining;
+                    if (TryGetRemaining(out remaining) && remaining <= TimeSpan.Zero)
+                    {
+                        OnCountdown();
+                        return;
+                    }
+                    KeepAlive();
+                });
+            }
         }
 
         void ApplySettings(Settings updated)
         {
+            int previousDuration = settings.DefaultDurationMinutes;
             settings.Mode = updated.Mode;
             settings.SimulateInput = updated.SimulateInput;
             settings.StartBehavior = updated.StartBehavior;
             settings.DefaultDurationMinutes = updated.DefaultDurationMinutes;
             settings.ShowNotifications = updated.ShowNotifications;
             settings.Save();
+
+            if (active && settings.DefaultDurationMinutes != previousDuration)
+            {
+                SetActive(true, settings.DefaultDurationMinutes);
+                return;
+            }
+
             Power.Apply(active, settings.Mode);
             if (active) KeepAlive();
             UpdateUi();
@@ -192,9 +245,9 @@ namespace PcStayAwake
             else
             {
                 string what = settings.Mode == AwakeMode.DisplayAndSystem ? "Bildschirm + PC" : "Nur PC";
-                if (endTime.HasValue)
+                TimeSpan left;
+                if (TryGetRemaining(out left))
                 {
-                    TimeSpan left = endTime.Value - DateTime.Now;
                     if (left < TimeSpan.Zero) left = TimeSpan.Zero;
                     status = string.Format("Aktiv ({0}) – noch {1}:{2:00}:{3:00}",
                         what, (int)left.TotalHours, left.Minutes, left.Seconds);
@@ -237,20 +290,39 @@ namespace PcStayAwake
 
         // ================= Lebenszyklus =================
 
+        void BeginInvokeSafe(MethodInvoker action)
+        {
+            if (exiting || disposed || invoker == null || invoker.IsDisposed || !invoker.IsHandleCreated)
+                return;
+            try
+            {
+                invoker.BeginInvoke(action);
+            }
+            catch (ObjectDisposedException) { }
+            catch (InvalidOperationException) { }
+        }
+
         void ListenForSignals()
         {
             var handles = new WaitHandle[] { showEvent, exitEvent };
-            while (true)
+            try
             {
-                int idx = WaitHandle.WaitAny(handles);
-                if (idx == 0)
-                    invoker.BeginInvoke((MethodInvoker)ShowSettings);
-                else
+                while (!exiting)
                 {
-                    invoker.BeginInvoke((MethodInvoker)ExitApp);
-                    return;
+                    int idx = WaitHandle.WaitAny(handles);
+                    if (exiting) return;
+                    if (idx == 0)
+                    {
+                        BeginInvokeSafe(ShowSettings);
+                    }
+                    else
+                    {
+                        BeginInvokeSafe(ExitApp);
+                        return;
+                    }
                 }
             }
+            catch (ObjectDisposedException) { }
         }
 
         void ExitApp()
@@ -258,15 +330,42 @@ namespace PcStayAwake
             if (exiting) return;
             exiting = true;
 
+            try { exitEvent.Set(); } catch { }
+            if (listener != null && listener.IsAlive && Thread.CurrentThread != listener)
+                listener.Join(200);
+
             if (settingsForm != null && !settingsForm.IsDisposed) settingsForm.Close();
             SystemEvents.PowerModeChanged -= OnPowerModeChanged;
             keepAliveTimer.Stop();
             countdownTimer.Stop();
             Power.Apply(false, settings.Mode);
 
-            tray.Visible = false;
-            tray.Dispose();
+            Dispose();
             ExitThread();
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing && !disposed)
+            {
+                disposed = true;
+                exiting = true;
+                SystemEvents.PowerModeChanged -= OnPowerModeChanged;
+                keepAliveTimer.Dispose();
+                countdownTimer.Dispose();
+                tray.Visible = false;
+                tray.Icon = null;
+                tray.Dispose();
+                menu.Dispose();
+                toggleFont.Dispose();
+                iconActive.Dispose();
+                iconSystemOnly.Dispose();
+                iconPaused.Dispose();
+                showEvent.Dispose();
+                exitEvent.Dispose();
+                invoker.Dispose();
+            }
+            base.Dispose(disposing);
         }
     }
 }
